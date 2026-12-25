@@ -22,6 +22,8 @@
 //   ONCE                             Set to "1" to run a single evaluation cycle and exit
 
 import { resolve } from 'node:path';
+import { screen, fetchDaily, supertrend } from './screen.mjs';
+import { exitSignal } from './exits.mjs';
 import { pathToFileURL } from 'node:url';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
@@ -125,6 +127,7 @@ async function step(state) {
       {
         qty: Number(p.qty ?? 0),
         markPrice: p.mark_price != null ? Number(p.mark_price) : null,
+        avgCost: Number(p.avg_cost ?? p.average_cost ?? p.cost_basis ?? 0) || null,
       },
     ]),
   );
@@ -142,10 +145,40 @@ async function step(state) {
     if (hist.length > 32) hist.shift();
     state.history.set(symbol, hist);
 
-    const signal = computeSignal(hist);
+    // Daily momentum screen (Stage2 + Supertrend green), cached per UTC day.
+    const day = new Date().toISOString().slice(0,10);
+    if (state.screenDay !== day) {
+      state.screenDay = day;
+      try { state.selected = new Set((await screen()).map(r=>r.symbol)); }
+      catch(e){ console.warn('screen failed', e.message); state.selected = new Set(); }
+      console.log('selected', [...state.selected].join(','));
+    }
+    // Exits first: -7% stop, +10% half then breakeven/trailing, Supertrend red.
+    const ps = state.posState[symbol] ?? (pos.qty>0 ? {avgCost: pos.avgCost ?? price, qty: pos.qty, tpDone:false, peak:price} : null);
+    if (ps && pos.qty>0) {
+      ps.qty = pos.qty; ps.peak = Math.max(ps.peak ?? price, price);
+      if (!ps.avgCost && pos.avgCost) ps.avgCost = pos.avgCost;
+      let sig = exitSignal(ps, price);
+      if (!sig) { try { const st = supertrend(await fetchDaily(symbol)); if (st && st.trend===-1) sig={action:'sell_all',reason:'Supertrend red',qty:pos.qty}; } catch{} }
+      if (sig) {
+        state.seq += 1;
+        const cid = `mf1.${state.commit8}.${state.seq}`;
+        await apiJson(state.baseUrl, state.apiKey, '/v1/orders', {method:'POST', body: JSON.stringify({client_order_id:cid,symbol,asset_class:ASSET_CLASS,side:'sell',type:'market',qty:Math.min(pos.qty,sig.qty).toFixed(6),time_in_force:TIME_IN_FORCE})});
+        console.log(`exit ${symbol} ${sig.action} ${sig.reason} id=${cid}`);
+        if (sig.action==='sell_half') ps.tpDone = true; else delete state.posState[symbol];
+        if (state.posState[symbol]) state.posState[symbol]=ps;
+        continue;
+      }
+      state.posState[symbol]=ps;
+    }
+    const signal = state.selected?.has(symbol) ? 1 : 0;
     const currentValue = pos.qty * price;
     const targetNotional = signal > 0 ? equity * state.maxPosFrac : 0;
-    const deltaNotional = targetNotional - currentValue;
+    // Stage entries: at most half target per day => >=2 fills/name across Dec28-29.
+    const boughtKey = symbol+day;
+    const capToday = equity * state.maxPosFrac / 2 - (state.boughtToday[boughtKey] ?? 0);
+    let deltaNotional = targetNotional - currentValue;
+    if (deltaNotional > 0) deltaNotional = Math.min(deltaNotional, Math.max(0, capToday));
     if (Math.abs(deltaNotional) < equity * 0.01) continue;
 
     state.seq += 1;
@@ -182,6 +215,7 @@ async function step(state) {
     const orderStatus = accepted.order?.status ?? 'accepted';
     const orderId = accepted.receipt?.order_id ?? accepted.order?.id ?? '';
     const sizeDesc = orderRequest.notional ? `$${orderRequest.notional}` : orderRequest.qty;
+    if(orderRequest.side==='buy'){state.boughtToday[symbol+new Date().toISOString().slice(0,10)]=(state.boughtToday[symbol+new Date().toISOString().slice(0,10)]??0)+Number(orderRequest.notional); state.posState[symbol]=state.posState[symbol]??{avgCost:price,qty:pos.qty,tpDone:false,peak:price};}
     console.log(`[${new Date().toISOString()}] ${orderRequest.side} ${sizeDesc} ${symbol} id=${clientOrderId} order=${orderId} status=${orderStatus}`);
   }
 }
@@ -216,6 +250,7 @@ async function main() {
     referencePrice,
     seq: 0,
     history: new Map(),
+    posState: {}, boughtToday: {}, selected: new Set(), screenDay: null,
   };
   console.log(`Starting predicted-stocks-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
 
