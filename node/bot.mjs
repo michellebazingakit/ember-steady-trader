@@ -22,7 +22,7 @@
 //   ONCE                             Set to "1" to run a single evaluation cycle and exit
 
 import { resolve } from 'node:path';
-import { screen, fetchDaily, supertrend } from './screen.mjs';
+import { screen, fetchDaily, fetchPrice, supertrend, UNIVERSE } from './screen.mjs';
 import { exitSignal } from './exits.mjs';
 import { pathToFileURL } from 'node:url';
 
@@ -96,6 +96,7 @@ async function resolveMarketPrice(state, symbol, position) {
   const refMapPrice = state.referencePrices.get(symbol);
   if (Number.isFinite(refMapPrice) && refMapPrice > 0) return refMapPrice;
   if (Number.isFinite(state.referencePrice) && state.referencePrice > 0) return state.referencePrice;
+  try { const live = await fetchPrice(symbol); if (live) return live; } catch {}
   if (position && Number.isFinite(position.markPrice) && position.markPrice > 0) return position.markPrice;
   return null;
 }
@@ -227,7 +228,7 @@ async function main() {
   if (!COMMIT8_RE.test(commit8)) {
     throw new Error('RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA');
   }
-  const symbols = (process.env.TRADE_SYMBOLS ?? 'SPY,QQQ,AAPL,MSFT,GOOGL,AMZN')
+  const symbols = (process.env.TRADE_SYMBOLS ?? UNIVERSE.join(','))
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -248,15 +249,22 @@ async function main() {
     priceFeedUrl,
     referencePrices,
     referencePrice,
-    seq: 0,
+    seq: Math.floor(Date.now() / 1000), // unique across restarts/nights
     history: new Map(),
     posState: {}, boughtToday: {}, selected: new Set(), screenDay: null,
   };
   console.log(`Starting predicted-stocks-week-01 bot (asset_class=${ASSET_CLASS}, tif=${TIME_IN_FORCE}, symbols=${symbols.join(',')}, commit8=${commit8}, maxPosFrac=${maxPosFrac})`);
 
+  const marketOpen = () => {
+    if (process.env.FORCE === '1') return true;
+    const et = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/New_York' }));
+    const mins = et.getHours() * 60 + et.getMinutes();
+    return et.getDay() >= 1 && et.getDay() <= 5 && mins >= 570 && mins < 960; // 09:30-16:00 ET
+  };
   while (true) {
     try {
-      await step(state);
+      if (marketOpen()) await step(state);
+      else console.log(`[${new Date().toISOString()}] NYSE closed, waiting`);
     } catch (err) {
       console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
     }

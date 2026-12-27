@@ -88,3 +88,14 @@ export async function screen(universe = UNIVERSE, maxNames = 6) {
   // Top maxNames x 5% = ~30% total. SPY/QQQ allowed as ballast if ranked in.
   return out.sort((a,b)=>b.rank-a.rank).slice(0, maxNames);
 }
+
+// Latest traded price (intraday) from the same Yahoo feed; null if unavailable.
+export async function fetchPrice(symbol) {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1m`;
+  const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0' } });
+  if (!res.ok) return null;
+  const j = await res.json();
+  const meta = j?.chart?.result?.[0]?.meta;
+  const price = Number(meta?.regularMarketPrice);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
